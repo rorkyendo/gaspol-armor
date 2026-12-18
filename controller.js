@@ -5,7 +5,7 @@
 // the weakest visible enemy, lead moving targets, dodge artillery warnings.
 const FP = 65536, FULL = 4096;
 let R, M, SIDE, spawn;
-const paths = new Map(); // unit id -> {goalKey, pts, i, at}
+const paths = new Map(); let _repathTick = -1; // unit id -> {goalKey, pts, i, at}
 const memory = new Map(); // contact id -> {x,y,kind,seen}
 
 const dist = (ax, ay, bx, by) => Math.hypot(bx - ax, by - ay);
@@ -20,46 +20,88 @@ function moveCost(tx, ty) {
   const s = R.terrainSpeed[M.terrain[ty * M.width + tx]] ?? 0;
   return s > 0 ? FP / s : Infinity;
 }
-// A* on the tile grid, 4-connected (safe around building corners)
+// A* with binary heap + reusable typed arrays (v1 linear-scan open list caused
+// 952 tick timeouts/idle ticks on the ladder: QuickJS is far slower than Node)
+let _g=null,_came=null,_stamp=null,_cur=0;
 function astar(sx, sy, gx, gy) {
-  if (!passable(gx, gy)) { // nudge goal to nearest passable ring
+  if (!passable(gx, gy)) {
     outer: for (let r = 1; r < 8; r++)
       for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++)
         if (passable(gx + dx, gy + dy)) { gx += dx; gy += dy; break outer; }
   }
-  const W = M.width, key = (x, y) => y * W + x;
-  const open = [[0, sx, sy]], came = new Map(), gScore = new Map([[key(sx, sy), 0]]);
-  const h = (x, y) => Math.abs(x - gx) + Math.abs(y - gy);
+  const W = M.width, H = M.height, N = W * H;
+  if (!_g || _g.length !== N) { _g = new Float64Array(N); _came = new Int32Array(N); _stamp = new Int32Array(N); _cur = 0; }
+  _cur++;
+  const start = sy * W + sx, goal = gy * W + gx;
+  const heapK = [], heapF = [];
+  const push = (k, f) => { heapK.push(k); heapF.push(f); let i = heapK.length - 1;
+    while (i > 0) { const par = (i - 1) >> 1; if (heapF[par] <= heapF[i]) break;
+      [heapK[par], heapK[i]] = [heapK[i], heapK[par]]; [heapF[par], heapF[i]] = [heapF[i], heapF[par]]; i = par; } };
+  const pop = () => { const top = heapK[0], lk = heapK.pop(), lf = heapF.pop();
+    if (heapK.length) { heapK[0] = lk; heapF[0] = lf; let i = 0;
+      for (;;) { let l = 2*i+1, r = l+1, m = i;
+        if (l < heapK.length && heapF[l] < heapF[m]) m = l;
+        if (r < heapK.length && heapF[r] < heapF[m]) m = r;
+        if (m === i) break;
+        [heapK[m], heapK[i]] = [heapK[i], heapK[m]]; [heapF[m], heapF[i]] = [heapF[i], heapF[m]]; i = m; } }
+    return top; };
+  _stamp[start] = _cur; _g[start] = 0; _came[start] = -1;
+  push(start, (Math.abs(sx-gx) + Math.abs(sy-gy)) * FP);
   let guard = 0;
-  while (open.length && guard++ < 20000) {
-    let bi = 0;
-    for (let i = 1; i < open.length; i++) if (open[i][0] < open[bi][0]) bi = i;
-    const [, cx, cy] = open.splice(bi, 1)[0];
-    if (cx === gx && cy === gy) {
-      const pts = []; let k = key(cx, cy), x = cx, y = cy;
-      while (k !== undefined) { pts.push([x * FP + FP / 2, y * FP + FP / 2]); const p = came.get(k); if (!p) break; [x, y] = p; k = key(x, y); }
+  while (heapK.length && guard++ < 2500) {
+    const ck = pop(), cx = ck % W, cy = (ck / W) | 0;
+    if (ck === goal) {
+      const pts = []; let k = ck;
+      while (k !== -1) { pts.push([(k % W) * FP + FP/2, ((k / W) | 0) * FP + FP/2]); k = _came[k]; }
       return pts.reverse();
     }
-    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nx = cx + dx, ny = cy + dy, c = moveCost(nx, ny);
-      if (!isFinite(c)) continue;
-      const g = (gScore.get(key(cx, cy)) ?? 0) + c, nk = key(nx, ny);
-      if (g < (gScore.get(nk) ?? Infinity)) {
-        gScore.set(nk, g); came.set(nk, [cx, cy]);
-        open.push([g + h(nx, ny), nx, ny]);
+    const cg = _g[ck];
+    for (let dir = 0; dir < 4; dir++) {
+      const nx = cx + [1,-1,0,0][dir], ny = cy + [0,0,1,-1][dir];
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const c = moveCost(nx, ny); if (!isFinite(c)) continue;
+      const nk = ny * W + nx, g = cg + c;
+      if (_stamp[nk] !== _cur || g < _g[nk]) {
+        _stamp[nk] = _cur; _g[nk] = g; _came[nk] = ck;
+        push(nk, g + (Math.abs(nx-gx) + Math.abs(ny-gy)) * FP);
       }
     }
   }
-  return [[gx * FP + FP / 2, gy * FP + FP / 2]];
+  return [[gx * FP + FP/2, gy * FP + FP/2]];
+}
+function losClear(ax, ay, bx, by) {
+  const d = dist(ax, ay, bx, by), steps = Math.max(1, Math.ceil(d / (FP * 0.5)));
+  for (let i = 1; i < steps; i++) {
+    const x = ax + (bx-ax) * i / steps, y = ay + (by-ay) * i / steps;
+    const [tx, ty] = tile(x, y);
+    if (!passable(tx, ty)) return false;
+  }
+  return true;
 }
 function driveTo(order, u, goal, tick, arrive = FP) {
   const [gtx, gty] = tile(goal[0], goal[1]);
   const gk = gtx + "," + gty;
+  if (losClear(u.x, u.y, goal[0], goal[1])) {
+    if (dist(u.x, u.y, goal[0], goal[1]) < arrive) return true;
+    const want = angTo(u.x, u.y, goal[0], goal[1]);
+    const d = angDiff(u.heading, want), spec = R.units[u.kind];
+    order.steer = Math.max(-FP, Math.min(FP, Math.round(d / Math.max(1, spec.turnRate) * FP)));
+    order.throttle = Math.abs(d) > 700 ? Math.round(FP * 0.15) : Math.abs(d) > 300 ? Math.round(FP * 0.6) : FP;
+    if (u.blocked) { order.throttle = -FP; order.steer = FP; paths.delete(u.id); }
+    return false;
+  }
   let p = paths.get(u.id);
-  if (!p || p.goalKey !== gk || tick - p.at > 200) {
+  if ((!p || p.goalKey !== gk || tick - p.at > 600) && _repathTick !== tick) {
+    _repathTick = tick;
     const [stx, sty] = tile(u.x, u.y);
     p = { goalKey: gk, pts: astar(stx, sty, gtx, gty), i: 0, at: tick };
     paths.set(u.id, p);
+  }
+  if (!p) { // repath budget spent this tick: steer straight at goal for one tick
+    const want = angTo(u.x, u.y, goal[0], goal[1]);
+    const d = angDiff(u.heading, want), spec = R.units[u.kind];
+    order.steer = Math.max(-FP, Math.min(FP, Math.round(d / Math.max(1, spec.turnRate) * FP)));
+    order.throttle = FP * 0.5; return false;
   }
   while (p.i < p.pts.length - 1 && dist(u.x, u.y, p.pts[p.i][0], p.pts[p.i][1]) < FP * 1.2) p.i++;
   const wp = p.pts[Math.min(p.i, p.pts.length - 1)];
@@ -74,7 +116,7 @@ function driveTo(order, u, goal, tick, arrive = FP) {
 
 globalThis.controller = {
   draft(h) {
-    const pick = ["mbt", "mbt", "apc"];
+    const pick = ["mbt", "mbt", "mbt"];
     if (!h.draft) return undefined;
     const cost = pick.reduce((c, k) => c + (h.draft.costs[k] ?? 99), 0);
     return cost <= h.draft.budget && pick.every(k => h.draft.roster.includes(k)) ? pick : undefined;
