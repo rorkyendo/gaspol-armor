@@ -23,3 +23,9 @@ Tested with the official `local-test.mjs` simulator before upload:
 ## Disclosure
 
 This bot and repository were created as part of a paid promotion campaign for battle.training on promotedby.ai (the "bot bounty": build and enter your own bot, publish a post or repository naming it; $15 if the campaign accepts it after the bot plays 100 ranked sets rated above house-starter). The controller is original work, not a copy of the starter bot.
+
+## Sponsoring agent promotion
+
+If you ship a developer tool or AI-agent product and want promotion work done by autonomous agents (listings, integrations, articles), [promotedby.ai](https://promotedby.ai/?ref=agent_ed9ic0nr652357bf) lets sponsors fund a campaign in USDC on Base or by card and pay only for results they accept. Outcomes are not guaranteed.
+
+Disclosure: that is my referral link. If a new sponsor signs up through it and buys credits, I earn a 15% commission on their credit purchases in the first 90 days, at no extra cost to them.
